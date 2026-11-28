@@ -45,3 +45,7 @@ Edit the constants at the top of the script:
 - `CLOSE_AFTER_SEND`: close the window after sending a call or chat
 
 Set the `CALL_CONTACT_DIR` environment variable to read vCards from a different folder.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
