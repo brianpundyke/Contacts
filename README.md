@@ -12,9 +12,16 @@ It reads the vCards that KDE Connect copies from the phone, so it doesn't need A
 
 ## Install
 
+Link the script and its desktop entry from a clone of this repo, so updates take effect straight away:
+
 ```sh
-install -m 755 call-contact ~/.local/bin/
+ln -s "$PWD/call-contact" ~/.local/bin/call-contact
+ln -s "$PWD/call-contact.desktop" ~/.local/share/applications/call-contact.desktop
 ```
+
+`~/.local/bin` must be on the PATH of your desktop session; it is by default on Fedora.
+
+The desktop entry adds **Call contact** to the application menu and KRunner (Alt+Space, type "call"). To open it with a key, go to System Settings → Keyboard → Shortcuts → Add New → Application and pick Call contact.
 
 ## Usage
 

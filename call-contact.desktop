@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Call contact
+GenericName=Phone dialer
+Comment=Search phone contacts and call or WhatsApp them via KDE Connect
+Exec=call-contact %u
+Icon=call-start
+Terminal=false
+Categories=Network;Telephony;
+Keywords=phone;call;dial;whatsapp;contact;kdeconnect;
+StartupWMClass=call-contact
