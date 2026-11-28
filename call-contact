@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""
+call-contact — search your phone's contacts on the laptop and ring them
+(or open WhatsApp) on the phone via KDE Connect.
+
+Reads the vCards KDE Connect copies from the phone. No Akonadi needed.
+
+Usage:
+    call-contact            # open the window
+    call-contact jim        # open the window with "jim" already searched
+    call-contact --list jim # print matches in the terminal
+    call-contact --refresh  # re-pull all contacts from the phone (picks up deletions)
+
+Window keys:
+    type to search, ↑/↓ to move, Enter = phone call, Ctrl+Enter = WhatsApp,
+    F5 = refresh from phone, Esc = close
+
+Needs: kdeconnect-cli, qdbus, and PyQt6 or PySide6
+       (sudo dnf install python3-pyqt6)
+"""
+
+import glob
+import os
+import quopri
+import re
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+
+# ---- settings -------------------------------------------------------------
+CONTACTS_BASE = os.path.expanduser(
+    os.environ.get("CALL_CONTACT_DIR", "~/.local/share/kpeoplevcard/kdeconnect-*"))
+DEFAULT_COUNTRY = "44"    # WhatsApp: numbers starting with a single 0 get +44
+SPAIN_COUNTRY = "34"      # WhatsApp: bare 9-digit numbers starting 6/7/8/9 get +34
+CLOSE_AFTER_SEND = True   # close the window after sending a call / WhatsApp
+BACKUP_DIR = os.path.expanduser("~/.cache/call-contact-prev")
+TITLE = "Call contact"
+# ---------------------------------------------------------------------------
+
+
+# ===== reading vCards =======================================================
+
+def unfold(text):
+    """Join folded vCard lines (3.0/4.0 leading-space folding and 2.1 quoted-printable soft breaks)."""
+    lines = []
+    for raw in text.splitlines():
+        if lines and raw[:1] in (" ", "\t"):
+            lines[-1] += raw[1:]
+        elif lines and lines[-1].endswith("=") and "QUOTED-PRINTABLE" in lines[-1].split(":", 1)[0].upper():
+            lines[-1] = lines[-1][:-1] + raw
+        else:
+            lines.append(raw)
+    return lines
+
+
+def decode_value(params, value):
+    if "QUOTED-PRINTABLE" in params.upper():
+        m = re.search(r"CHARSET=([^;:]+)", params, re.I)
+        charset = m.group(1) if m else "utf-8"
+        value = quopri.decodestring(value.encode("ascii", "replace")).decode(charset, "replace")
+    return value.replace("\\,", ",").replace("\\;", ";").strip()
+
+
+def tel_label(params):
+    skip = {"TEL", "PREF", "VOICE", "X-INTERNET"}
+    parts = []
+    for p in params.split(";"):
+        p = p.split("=", 1)[-1] if p.upper().startswith("TYPE=") else p
+        for t in p.split(","):
+            t = t.strip().upper()
+            if t and t not in skip and "=" not in t:
+                parts.append(t.lower())
+    return "/".join(dict.fromkeys(parts)) or "phone"
+
+
+def fold(s):
+    """Lower-case and strip accents so 'munoz' finds 'Muñoz'."""
+    return "".join(ch for ch in unicodedata.normalize("NFKD", s.lower()) if not unicodedata.combining(ch))
+
+
+def load_contacts():
+    """Return a sorted list of {'name', 'tels': [(number, label), ...]}."""
+    contacts = []
+    for path in sorted(glob.glob(os.path.join(CONTACTS_BASE, "*.vcf"))):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines = unfold(f.read())
+        except OSError:
+            continue
+        name, org, tels = "", "", []
+        for line in lines:
+            if ":" not in line:
+                continue
+            head, value = line.split(":", 1)
+            key = head.split(";", 1)[0].upper().split(".", 1)[-1]  # strip groups like item1.TEL
+            if key == "BEGIN":
+                name, org, tels = "", "", []
+            elif key == "FN":
+                name = decode_value(head, value)
+            elif key == "ORG" and not org:
+                org = decode_value(head, value).strip(";")
+            elif key == "TEL":
+                num = decode_value(head, value)
+                if num:
+                    tels.append((num, tel_label(head)))
+            elif key == "END":
+                seen, uniq = set(), []
+                for num, label in tels:
+                    d = re.sub(r"\D", "", num)
+                    if d and d not in seen:
+                        seen.add(d)
+                        uniq.append((num, label))
+                if uniq:
+                    contacts.append({"name": name or org or uniq[0][0], "tels": uniq,
+                                     "key": fold(name or org)})
+    contacts.sort(key=lambda c: c["key"])
+    return contacts
+
+
+def search(contacts, term):
+    words = fold(term).split()
+    digits = re.sub(r"\D", "", term)
+    if not words:
+        return list(contacts)
+    out = []
+    for c in contacts:
+        nums = " ".join(re.sub(r"\D", "", n) for n, _ in c["tels"])
+        if all(w in c["key"] for w in words) or (len(digits) >= 3 and digits in nums):
+            out.append(c)
+    return out
+
+
+# ===== phone actions =========================================================
+
+def whatsapp_number(num):
+    s = num.strip()
+    d = re.sub(r"\D", "", s)
+    if s.startswith("+"):
+        return d
+    if d.startswith("00"):
+        return d[2:]
+    if d.startswith("0"):
+        return DEFAULT_COUNTRY + d[1:]
+    if len(d) == 9 and d[0] in "6789":
+        return SPAIN_COUNTRY + d
+    return d
+
+
+def phone():
+    """(id, name) of the first reachable phone, or (None, None)."""
+    r = subprocess.run(["kdeconnect-cli", "-a", "--id-name-only"], capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        if line.strip():
+            dev, _, name = line.strip().partition(" ")
+            return dev, name or dev
+    return None, None
+
+
+def send(num, whatsapp=False):
+    """Send a tel: or wa.me link to the phone. Returns an error string or None."""
+    dev, _ = phone()
+    if not dev:
+        return "Phone not reachable by KDE Connect.\nCheck it's on the same network and paired."
+    url = ("https://wa.me/" + whatsapp_number(num)) if whatsapp else ("tel:" + re.sub(r"[^\d+]", "", num))
+    r = subprocess.run(["kdeconnect-cli", "-d", dev, "--share", url], capture_output=True, text=True)
+    if r.returncode != 0:
+        return "KDE Connect failed:\n" + (r.stderr or r.stdout)
+    return None
+
+
+def refresh():
+    """Re-pull all contacts from the phone so deletions reach the laptop.
+    KDE Connect only adds/updates files, never removes them, so the folder is
+    emptied (a copy is kept in BACKUP_DIR) and the phone asked to resend everything.
+    Returns (ok, message)."""
+    dev, _ = phone()
+    if not dev:
+        return False, "Phone not reachable by KDE Connect — nothing changed."
+    folder = os.path.expanduser(f"~/.local/share/kpeoplevcard/kdeconnect-{dev}")
+    if not os.path.isdir(folder):
+        return False, f"Contacts folder not found:\n{folder}"
+
+    shutil.rmtree(BACKUP_DIR, ignore_errors=True)
+    os.makedirs(BACKUP_DIR)
+    old = set()
+    for f in glob.glob(os.path.join(folder, "*.vcf")):
+        old.add(os.path.basename(f))
+        shutil.move(f, BACKUP_DIR)
+
+    qdbus = shutil.which("qdbus") or shutil.which("qdbus-qt6") or "qdbus"
+    subprocess.run([qdbus, "org.kde.kdeconnect", f"/modules/kdeconnect/devices/{dev}/contacts",
+                    "org.kde.kdeconnect.device.contacts.synchronizeRemoteWithLocal"],
+                   capture_output=True)
+
+    # wait until files arrive and the count stops changing (max ~45 s)
+    last, stable = -1, 0
+    for _ in range(45):
+        time.sleep(1)
+        n = len(glob.glob(os.path.join(folder, "*.vcf")))
+        stable = stable + 1 if (n == last and n > 0) else 0
+        last = n
+        if stable >= 3:
+            break
+
+    new = {os.path.basename(f) for f in glob.glob(os.path.join(folder, "*.vcf"))}
+    if not new:
+        for f in old:
+            shutil.move(os.path.join(BACKUP_DIR, f), folder)
+        return False, "The phone sent no contacts — old copy restored, nothing changed."
+    return True, f"{len(new)} contacts. {len(old - new)} removed, {len(new - old)} added."
+
+
+# ===== window ================================================================
+
+def run_window(initial=""):
+    try:
+        from PyQt6 import QtCore, QtGui, QtWidgets
+        Signal = QtCore.pyqtSignal
+    except ImportError:
+        try:
+            from PySide6 import QtCore, QtGui, QtWidgets
+            Signal = QtCore.Signal
+        except ImportError:
+            sys.exit("call-contact needs PyQt6:  sudo dnf install python3-pyqt6")
+
+    Qt = QtCore.Qt
+
+    class RefreshWorker(QtCore.QThread):
+        done = Signal(bool, str)
+
+        def run(self):
+            ok, msg = refresh()
+            self.done.emit(ok, msg)
+
+    class Window(QtWidgets.QWidget):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle(TITLE)
+            self.setWindowIcon(QtGui.QIcon.fromTheme("call-start"))
+            self.resize(560, 520)
+
+            self.search = QtWidgets.QLineEdit(placeholderText="Search name or number…")
+            self.search.setClearButtonEnabled(True)
+            self.search.textChanged.connect(self.fill)
+            self.search.installEventFilter(self)
+
+            self.list = QtWidgets.QTreeWidget()
+            self.list.setHeaderLabels(["Name", "Number", "Type"])
+            self.list.setRootIsDecorated(False)
+            self.list.setAlternatingRowColors(True)
+            self.list.setUniformRowHeights(True)
+            self.list.header().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+            self.list.header().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+            self.list.header().setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+            self.list.header().setStretchLastSection(False)
+            self.list.itemDoubleClicked.connect(lambda *_: self.act(False))
+            self.list.currentItemChanged.connect(lambda *_: self.update_buttons())
+
+            self.call_btn = QtWidgets.QPushButton(QtGui.QIcon.fromTheme("call-start"), "Call")
+            self.call_btn.setToolTip("Phone call (Enter)")
+            self.call_btn.clicked.connect(lambda: self.act(False))
+            self.wa_btn = QtWidgets.QPushButton(QtGui.QIcon.fromTheme("im-user"), "WhatsApp")
+            self.wa_btn.setToolTip("Open WhatsApp chat (Ctrl+Enter)")
+            self.wa_btn.clicked.connect(lambda: self.act(True))
+            self.refresh_btn = QtWidgets.QPushButton(QtGui.QIcon.fromTheme("view-refresh"), "Refresh")
+            self.refresh_btn.setToolTip("Re-pull all contacts from the phone (F5)")
+            self.refresh_btn.clicked.connect(self.start_refresh)
+
+            buttons = QtWidgets.QHBoxLayout()
+            buttons.addWidget(self.call_btn)
+            buttons.addWidget(self.wa_btn)
+            buttons.addStretch()
+            buttons.addWidget(self.refresh_btn)
+
+            self.status = QtWidgets.QLabel()
+            self.status.setStyleSheet("color: palette(placeholder-text);")
+
+            lay = QtWidgets.QVBoxLayout(self)
+            lay.addWidget(self.search)
+            lay.addWidget(self.list, 1)
+            lay.addLayout(buttons)
+            lay.addWidget(self.status)
+
+            for keys, fn in (("Ctrl+Return", lambda: self.act(True)),
+                             ("Ctrl+Enter", lambda: self.act(True)),
+                             ("F5", self.start_refresh),
+                             ("Escape", self.close)):
+                QtGui.QShortcut(QtGui.QKeySequence(keys), self, activated=fn)
+
+            self.worker = None
+            self.load()
+            self.search.setText(initial)
+            self.search.setFocus()
+
+        # --- data ---
+        def load(self):
+            self.contacts = load_contacts()
+            dev, name = phone()
+            self.conn = f"Phone: {name}" if dev else "Phone not connected"
+            self.fill()
+
+        def fill(self):
+            term = self.search.text()
+            matches = search(self.contacts, term)
+            self.list.clear()
+            items = []
+            for c in matches:
+                for num, label in c["tels"]:
+                    it = QtWidgets.QTreeWidgetItem([c["name"], num, label])
+                    it.setData(0, Qt.ItemDataRole.UserRole, num)
+                    items.append(it)
+            self.list.addTopLevelItems(items)
+            if items:
+                self.list.setCurrentItem(items[0])
+            self.status.setText(f"{len(matches)} of {len(self.contacts)} contacts   ·   {self.conn}")
+            self.update_buttons()
+
+        def update_buttons(self):
+            has = self.list.currentItem() is not None
+            busy = self.worker is not None
+            self.call_btn.setEnabled(has and not busy)
+            self.wa_btn.setEnabled(has and not busy)
+            self.refresh_btn.setEnabled(not busy)
+
+        # --- actions ---
+        def act(self, whatsapp):
+            it = self.list.currentItem()
+            if it is None or self.worker is not None:
+                return
+            num = it.data(0, Qt.ItemDataRole.UserRole)
+            err = send(num, whatsapp)
+            if err:
+                QtWidgets.QMessageBox.warning(self, TITLE, err)
+                return
+            what = "WhatsApp chat" if whatsapp else "Call"
+            self.status.setText(f"{what} sent to phone: {it.text(0)} {num}")
+            if CLOSE_AFTER_SEND:
+                QtCore.QTimer.singleShot(600, self.close)
+
+        def start_refresh(self):
+            if self.worker is not None:
+                return
+            self.status.setText("Refreshing contacts from the phone…")
+            self.worker = RefreshWorker()
+            self.worker.done.connect(self.refresh_done)
+            self.update_buttons()
+            self.worker.start()
+
+        def refresh_done(self, ok, msg):
+            self.worker.wait()
+            self.worker = None
+            self.load()
+            if ok:
+                self.status.setText("Refreshed: " + msg)
+            else:
+                QtWidgets.QMessageBox.warning(self, TITLE, msg)
+            self.update_buttons()
+
+        # ↑/↓/PgUp/PgDn/Enter in the search box drive the list
+        def eventFilter(self, obj, ev):
+            if obj is self.search and ev.type() == QtCore.QEvent.Type.KeyPress:
+                k = ev.key()
+                if k in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+                    QtWidgets.QApplication.sendEvent(self.list, ev)
+                    return True
+                if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    self.act(bool(ev.modifiers() & Qt.KeyboardModifier.ControlModifier))
+                    return True
+            return super().eventFilter(obj, ev)
+
+        def closeEvent(self, ev):
+            if self.worker is not None:
+                self.worker.wait()   # don't leave a refresh half-done
+            super().closeEvent(ev)
+
+    app = QtWidgets.QApplication(sys.argv[:1])
+    app.setApplicationName("call-contact")
+    app.setDesktopFileName("call-contact")
+    w = Window()
+    w.show()
+    return app.exec()
+
+
+# ===== command line ==========================================================
+
+def main():
+    args = sys.argv[1:]
+    if "--refresh" in args:
+        ok, msg = refresh()
+        print(msg)
+        sys.exit(0 if ok else 1)
+    if "--list" in args:
+        term = " ".join(a for a in args if a != "--list")
+        for c in search(load_contacts(), term):
+            for num, label in c["tels"]:
+                print(f"{c['name']}\t{num}\t{label}")
+        return
+    sys.exit(run_window(" ".join(args)))
+
+
+if __name__ == "__main__":
+    main()
