@@ -40,8 +40,15 @@ call-contact --refresh  # re-pull all contacts from the phone (picks up deletion
 | ↑ / ↓ | move through the results |
 | Enter | phone call |
 | Ctrl+Enter | WhatsApp chat |
+| Ctrl+D or right-click | add or remove a favourite |
 | F5 | refresh contacts from the phone |
 | Esc | close |
+
+### Favourites and last call
+
+Favourites are marked ★ and listed first, in the window and in `--list`. They are kept on the laptop in `~/.config/call-contact/favourites`: KDE Connect doesn't send the phone's starred contacts. Each one is stored by the contact's id from the phone, so it survives a refresh or a rename.
+
+With the search box empty, the last number you called or opened in WhatsApp from call-contact is shown first, in italics, so Enter calls it again. Only calls started here count: KDE Connect can't read the phone's call log. It is stored in `~/.local/state/call-contact/last-call`.
 
 ## Settings
 

@@ -13,7 +13,11 @@ Usage:
 
 Window keys:
     type to search, ↑/↓ to move, Enter = phone call, Ctrl+Enter = WhatsApp,
-    F5 = refresh from phone, Esc = close
+    Ctrl+D or right-click = add/remove favourite, F5 = refresh from phone,
+    Esc = close
+
+With the search box empty, the last number called from here comes first,
+then favourites (★), then everyone else.
 
 Needs: kdeconnect-cli, qdbus, and PyQt6 or PySide6
        (sudo dnf install python3-pyqt6)
@@ -36,6 +40,8 @@ DEFAULT_COUNTRY = "44"    # WhatsApp: numbers starting with a single 0 get +44
 SPAIN_COUNTRY = "34"      # WhatsApp: bare 9-digit numbers starting 6/7/8/9 get +34
 CLOSE_AFTER_SEND = True   # close the window after sending a call / WhatsApp
 BACKUP_DIR = os.path.expanduser("~/.cache/call-contact-prev")
+FAVOURITES_FILE = os.path.expanduser("~/.config/call-contact/favourites")
+LAST_CALL_FILE = os.path.expanduser("~/.local/state/call-contact/last-call")
 TITLE = "Call contact"
 # ---------------------------------------------------------------------------
 
@@ -81,7 +87,9 @@ def fold(s):
 
 
 def load_contacts():
-    """Return a sorted list of {'name', 'tels': [(number, label), ...]}."""
+    """Return a sorted list of {'name', 'tels': [(number, label), ...], 'key', 'id'}.
+    'id' is the vCard's file name, which KDE Connect takes from the phone's
+    contact lookup key, so it stays the same across refreshes and renames."""
     contacts = []
     for path in sorted(glob.glob(os.path.join(CONTACTS_BASE, "*.vcf"))):
         try:
@@ -114,9 +122,52 @@ def load_contacts():
                         uniq.append((num, label))
                 if uniq:
                     contacts.append({"name": name or org or uniq[0][0], "tels": uniq,
-                                     "key": fold(name or org)})
+                                     "key": fold(name or org),
+                                     "id": os.path.basename(path)[:-4]})
     contacts.sort(key=lambda c: c["key"])
     return contacts
+
+
+# ===== favourites and last call ===============================================
+
+def write_file(path, text):
+    """Write text to path via a temporary file, so a crash can't leave it half-written."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def load_favourites():
+    """Set of favourite contact ids. File: one 'id<TAB>name' per line (the name is
+    only there to make the file readable)."""
+    try:
+        with open(FAVOURITES_FILE, encoding="utf-8") as f:
+            return {line.split("\t", 1)[0] for line in f if line.strip() and not line.startswith("#")}
+    except OSError:
+        return set()
+
+
+def save_favourites(favs, contacts):
+    names = {c["id"]: c["name"] for c in contacts}
+    lines = [f"{i}\t{names.get(i, '')}" for i in sorted(favs, key=lambda i: fold(names.get(i, i)))]
+    write_file(FAVOURITES_FILE, "# call-contact favourites: contact id<TAB>name\n"
+               + "".join(line + "\n" for line in lines))
+
+
+def load_last_call():
+    """(contact id, number, whatsapp) of the last call or chat sent, or None."""
+    try:
+        with open(LAST_CALL_FILE, encoding="utf-8") as f:
+            cid, num, kind = f.readline().rstrip("\n").split("\t")[:3]
+        return cid, num, kind == "whatsapp"
+    except (OSError, ValueError):
+        return None
+
+
+def save_last_call(cid, num, whatsapp):
+    write_file(LAST_CALL_FILE, f"{cid}\t{num}\t{'whatsapp' if whatsapp else 'call'}\n")
 
 
 def search(contacts, term):
@@ -257,6 +308,8 @@ def run_window(initial=""):
             self.list.header().setStretchLastSection(False)
             self.list.itemDoubleClicked.connect(lambda *_: self.act(False))
             self.list.currentItemChanged.connect(lambda *_: self.update_buttons())
+            self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self.list.customContextMenuRequested.connect(self.context_menu)
 
             self.call_btn = QtWidgets.QPushButton(QtGui.QIcon.fromTheme("call-start"), "Call")
             self.call_btn.setToolTip("Phone call (Enter)")
@@ -285,6 +338,7 @@ def run_window(initial=""):
 
             for keys, fn in (("Ctrl+Return", lambda: self.act(True)),
                              ("Ctrl+Enter", lambda: self.act(True)),
+                             ("Ctrl+D", self.toggle_favourite),
                              ("F5", self.start_refresh),
                              ("Escape", self.close)):
                 QtGui.QShortcut(QtGui.QKeySequence(keys), self, activated=fn)
@@ -297,23 +351,52 @@ def run_window(initial=""):
         # --- data ---
         def load(self):
             self.contacts = load_contacts()
+            self.favs = load_favourites()
             dev, name = phone()
             self.conn = f"Phone: {name}" if dev else "Phone not connected"
             self.fill()
 
-        def fill(self):
+        def fill(self, keep_id=None):
+            """Fill the list. Favourites come first (★); with the search box
+            empty the last number called from here comes before them.
+            keep_id: select that contact's first row afterwards, if shown."""
             term = self.search.text()
             matches = search(self.contacts, term)
             self.list.clear()
             items = []
-            for c in matches:
+
+            def row(c, num, label):
+                star = "★ " if c["id"] in self.favs else ""
+                it = QtWidgets.QTreeWidgetItem([star + c["name"], num, label])
+                it.setData(0, Qt.ItemDataRole.UserRole, num)
+                it.setData(1, Qt.ItemDataRole.UserRole, c["id"])
+                items.append(it)
+                return it
+
+            last = load_last_call() if not term.strip() else None
+            if last:
+                cid, num, whatsapp = last
+                c = next((c for c in self.contacts if c["id"] == cid), None)
+                label = next((lb for n, lb in (c["tels"] if c else []) if n == num), None)
+                if label:
+                    it = row(c, num, label + (" · last WhatsApp" if whatsapp else " · last call"))
+                    font = it.font(0)
+                    font.setItalic(True)
+                    for col in range(3):
+                        it.setFont(col, font)
+
+            for c in sorted(matches, key=lambda c: c["id"] not in self.favs):  # stable: keeps A–Z
                 for num, label in c["tels"]:
-                    it = QtWidgets.QTreeWidgetItem([c["name"], num, label])
-                    it.setData(0, Qt.ItemDataRole.UserRole, num)
-                    items.append(it)
+                    row(c, num, label)
+
             self.list.addTopLevelItems(items)
-            if items:
-                self.list.setCurrentItem(items[0])
+            current = next((it for it in items if keep_id
+                            and it.data(1, Qt.ItemDataRole.UserRole) == keep_id), None)
+            if current is None and items:
+                current = items[0]
+            if current is not None:
+                self.list.setCurrentItem(current)
+                self.list.scrollToItem(current)
             self.status.setText(f"{len(matches)} of {len(self.contacts)} contacts   ·   {self.conn}")
             self.update_buttons()
 
@@ -334,10 +417,50 @@ def run_window(initial=""):
             if err:
                 QtWidgets.QMessageBox.warning(self, TITLE, err)
                 return
+            try:
+                save_last_call(it.data(1, Qt.ItemDataRole.UserRole), num, whatsapp)
+            except OSError:
+                pass   # the call went through; only the "last call" row is lost
             what = "WhatsApp chat" if whatsapp else "Call"
-            self.status.setText(f"{what} sent to phone: {it.text(0)} {num}")
+            self.status.setText(f"{what} sent to phone: {it.text(0).removeprefix('★ ')} {num}")
             if CLOSE_AFTER_SEND:
                 QtCore.QTimer.singleShot(600, self.close)
+
+        def toggle_favourite(self, it=None):
+            it = it or self.list.currentItem()
+            if it is None:
+                return
+            cid = it.data(1, Qt.ItemDataRole.UserRole)
+            name = it.text(0).removeprefix("★ ")
+            if cid in self.favs:
+                self.favs.discard(cid)
+                msg = f"Removed from favourites: {name}"
+            else:
+                self.favs.add(cid)
+                msg = f"Added to favourites: {name}"
+            try:
+                save_favourites(self.favs, self.contacts)
+            except OSError as e:
+                QtWidgets.QMessageBox.warning(self, TITLE, f"Could not save favourites:\n{e}")
+                self.favs = load_favourites()
+                return
+            self.fill(keep_id=cid)
+            self.status.setText(msg)
+
+        def context_menu(self, pos):
+            it = self.list.itemAt(pos)
+            if it is None:
+                return
+            self.list.setCurrentItem(it)
+            fav = it.data(1, Qt.ItemDataRole.UserRole) in self.favs
+            menu = QtWidgets.QMenu(self)
+            menu.addAction(QtGui.QIcon.fromTheme("call-start"), "Call", lambda: self.act(False))
+            menu.addAction(QtGui.QIcon.fromTheme("im-user"), "WhatsApp", lambda: self.act(True))
+            menu.addSeparator()
+            menu.addAction(QtGui.QIcon.fromTheme("starred-symbolic" if fav else "non-starred-symbolic"),
+                           "Remove from favourites" if fav else "Add to favourites",
+                           lambda: self.toggle_favourite(it))
+            menu.exec(self.list.viewport().mapToGlobal(pos))
 
         def start_refresh(self):
             if self.worker is not None:
@@ -393,9 +516,11 @@ def main():
         sys.exit(0 if ok else 1)
     if "--list" in args:
         term = " ".join(a for a in args if a != "--list")
-        for c in search(load_contacts(), term):
+        favs = load_favourites()
+        for c in sorted(search(load_contacts(), term), key=lambda c: c["id"] not in favs):
+            star = "★ " if c["id"] in favs else ""
             for num, label in c["tels"]:
-                print(f"{c['name']}\t{num}\t{label}")
+                print(f"{star}{c['name']}\t{num}\t{label}")
         return
     sys.exit(run_window(" ".join(args)))
 
